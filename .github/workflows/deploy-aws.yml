@@ -1,0 +1,79 @@
+name: Verify & Deploy to AWS S3 + CloudFront
+
+on:
+  pull_request:
+    branches: [main, dev]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run static HTML, SEO, CSP & DSGVO checks
+        run: python3 tests/verify_site.py
+
+  terraform-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: Terraform fmt check
+        run: terraform fmt -check -recursive infra/
+      - name: Terraform init & validate (offline)
+        working-directory: infra
+        run: terraform init -backend=false && terraform validate
+
+  deploy:
+    needs: [verify, terraform-lint]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enforce resolved Impressum before live deployment
+        run: python3 tests/verify_site.py --strict-imprint
+
+      - name: Configure AWS credentials via Keyless OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-central-1
+
+      - name: Sync static assets with long-lived immutable cache
+        run: |
+          aws s3 sync assets/ "s3://${{ vars.S3_BUCKET_NAME }}/assets/" --delete \
+            --cache-control "public,max-age=31536000,immutable"
+          aws s3 sync styles/ "s3://${{ vars.S3_BUCKET_NAME }}/styles/" --delete \
+            --cache-control "public,max-age=604800"
+          aws s3 sync scripts/ "s3://${{ vars.S3_BUCKET_NAME }}/scripts/" --delete \
+            --cache-control "public,max-age=604800"
+
+      - name: Sync HTML & root metadata with short cache
+        run: |
+          aws s3 sync . "s3://${{ vars.S3_BUCKET_NAME }}/" \
+            --exclude "*" \
+            --include "*.html" \
+            --include "robots.txt" \
+            --include "sitemap.xml" \
+            --include "site.webmanifest" \
+            --cache-control "public,max-age=300,must-revalidate"
+
+      - name: Invalidate CloudFront edge cache
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id "${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}" \
+            --paths "/*"
